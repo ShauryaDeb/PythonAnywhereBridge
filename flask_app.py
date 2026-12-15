@@ -110,7 +110,7 @@ def get_assignments():
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "service": "PythonAnywhereBridge"})
+    return jsonify({"status": "ok", "service": "PythonAnywhereBridge", "version": "1.1.0"})
 
 
 def fetch_github_source():
