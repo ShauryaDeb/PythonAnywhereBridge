@@ -110,7 +110,7 @@ def get_assignments():
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "service": "PythonAnywhereBridge", "version": "1.1.0"})
+    return jsonify({"status": "ok", "service": "PythonAnywhereBridge", "version": "1.2.0"})
 
 
 def fetch_github_source():
@@ -212,6 +212,189 @@ def deploy():
         if staged is not None:
             staged.unlink(missing_ok=True)
         DEPLOY_LOCK.release()
+
+
+
+# Stateless JSON-RPC MCP bridge; no additional dependencies.
+import re
+import json
+from flask import send_from_directory
+
+MCP_API_KEY = os.environ.get("MCP_API_KEY")
+PROJECT_ROOT = BASE_DIR / "projects"
+PROJECT_LOCK = threading.RLock()
+TOOLS = {}
+
+def tool(name, description, properties, required):
+    def register(fn):
+        TOOLS[name] = (fn, {"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": properties,
+                            "required": required, "additionalProperties": False}})
+        return fn
+    return register
+
+S = {"type": "string"}
+def project_path(name):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", name):
+        raise ValueError("Use a lowercase project slug")
+    root = PROJECT_ROOT.resolve()
+    p = root / name
+    if p.is_symlink() or p.resolve().parent != root:
+        raise ValueError("Invalid project path")
+    return p
+
+def safe_file(root, path):
+    if not isinstance(path, str) or not path or any(
+        not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", part)
+        for part in path.split("/")
+    ):
+        raise ValueError("Invalid file path")
+    p = root / path
+    if not p.resolve().is_relative_to(root.resolve()):
+        raise ValueError("Path escapes project")
+    if p.suffix.lower() not in {".html", ".css", ".js", ".json", ".txt", ".md", ".svg", ".py"}:
+        raise ValueError("Unsupported file extension")
+    return p
+
+def url_for_project(name):
+    return "https://" + PA_DOMAIN + "/apps/" + name + "/"
+
+@tool("create_project", "Create a project workspace.", {"name": S}, ["name"])
+def create_project(name):
+    p = project_path(name)
+    p.mkdir(parents=True, exist_ok=False)
+    return {"project": name}
+
+@tool("write_files", "Write project files. Python files are stored but never executed or publicly served.",
+      {"name": S, "files": {"type": "object", "additionalProperties": S}}, ["name", "files"])
+def write_files(name, files):
+    root = project_path(name)
+    if not root.is_dir():
+        raise ValueError("Project not found")
+    if not isinstance(files, dict) or len(files) > 50:
+        raise ValueError("Maximum 50 files")
+    staged = [(safe_file(root, path), value) for path, value in files.items()]
+    if any(not isinstance(v, str) or len(v.encode()) > 512000 for _, v in staged):
+        raise ValueError("Maximum 512 KB per file")
+    if sum(len(v.encode()) for _, v in staged) > 2000000:
+        raise ValueError("Maximum 2 MB per request")
+    for p, value in staged:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=p.parent, delete=False) as tmp:
+            tmp.write(value.encode())
+            temp = tmp.name
+        os.replace(temp, p)
+    return {"written": list(files)}
+
+@tool("read_file", "Read a project source file.", {"name": S, "path": S}, ["name", "path"])
+def read_file(name, path):
+    p = safe_file(project_path(name), path)
+    if p.stat().st_size > 512000:
+        raise ValueError("File too large")
+    return {"content": p.read_text()}
+
+@tool("list_files", "List project files.", {"name": S}, ["name"])
+def list_files(name):
+    root = project_path(name)
+    if not root.is_dir():
+        raise ValueError("Project not found")
+    return {"files": sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())[:500]}
+
+@tool("list_projects", "List project workspaces.", {}, [])
+def list_projects():
+    PROJECT_ROOT.mkdir(exist_ok=True)
+    return {"projects": [{"name": p.name, "url": url_for_project(p.name)}
+        for p in sorted(PROJECT_ROOT.iterdir()) if p.is_dir() and not p.is_symlink()]}
+
+@tool("deploy_project", "Publish static project and return its URL. Files become public.",
+      {"name": S}, ["name"])
+def deploy_project(name):
+    root = project_path(name)
+    if not (root / "index.html").is_file():
+        raise ValueError("index.html required")
+    (root / ".published").touch()
+    return {"url": url_for_project(name), "status": "published"}
+
+@tool("delete_project", "Move a project to private trash; requires explicit confirmation.",
+      {"name": S, "confirm": {"type": "boolean"}}, ["name", "confirm"])
+def delete_project(name, confirm):
+    if confirm is not True:
+        raise ValueError("Confirmation required")
+    root = project_path(name)
+    trash = BASE_DIR / ".project_trash"
+    trash.mkdir(mode=0o700, exist_ok=True)
+    root.rename(trash / (name + "-" + uuid.uuid4().hex))
+    return {"status": "moved_to_trash"}
+
+@tool("check_python", "Syntax-check a Python project file without executing it.",
+      {"name": S, "path": S}, ["name", "path"])
+def check_python(name, path):
+    p = safe_file(project_path(name), path)
+    if p.suffix != ".py":
+        raise ValueError("Python file required")
+    compile(p.read_text(), p.name, "exec")
+    return {"status": "valid_syntax"}
+
+@app.get("/apps/<name>/")
+@app.get("/apps/<name>/<path:filename>")
+def hosted_project(name, filename="index.html"):
+    try:
+        root = project_path(name)
+        p = safe_file(root, filename)
+        if not (root / ".published").is_file() or p.suffix.lower() not in {
+            ".html", ".css", ".js", ".json", ".txt", ".svg"
+        }:
+            return "", 404
+        response = send_from_directory(root, filename)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Content-Security-Policy"] = "sandbox allow-scripts allow-forms allow-popups; default-src https: data: blob: 'unsafe-inline'; connect-src https:; base-uri 'none'"
+        return response
+    except (ValueError, OSError):
+        return "", 404
+
+@app.route("/mcp", methods=["GET", "POST", "DELETE"])
+def mcp():
+    if not MCP_API_KEY:
+        return jsonify({"error": "MCP_API_KEY not configured"}), 503
+    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + MCP_API_KEY):
+        return jsonify({"error": "Unauthorized"}), 401
+    if request.method != "POST":
+        return "", 405
+    if request.content_length and request.content_length > 3000000:
+        return "", 413
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or data.get("jsonrpc") != "2.0":
+        return jsonify({"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid request"}})
+    method = data.get("method")
+    params = data.get("params") or {}
+    rid = data.get("id")
+    def result(value):
+        return jsonify({"jsonrpc":"2.0","id":rid,"result":value})
+    def error(code, message):
+        return jsonify({"jsonrpc":"2.0","id":rid,"error":{"code":code,"message":message}})
+    if "id" not in data:
+        return "", 202
+    if method == "initialize":
+        version = params.get("protocolVersion")
+        return result({"protocolVersion": version if version in {"2025-03-26","2025-06-18","2025-11-25"} else "2025-03-26",
+            "capabilities":{"tools":{}}, "serverInfo":{"name":"PythonAnywhereBridge","version":"1.2.0"}})
+    if method == "ping":
+        return result({})
+    if method == "tools/list":
+        return result({"tools":[spec for _, spec in TOOLS.values()]})
+    if method == "tools/call":
+        name = params.get("name")
+        if name not in TOOLS:
+            return error(-32602, "Unknown tool")
+        try:
+            with PROJECT_LOCK:
+                value = TOOLS[name][0](**(params.get("arguments") or {}))
+            return result({"content":[{"type":"text","text":json.dumps(value)}]})
+        except Exception as exc:
+            app.logger.warning("MCP tool failed: %s", name)
+            message = str(exc) if isinstance(exc, (ValueError, SyntaxError)) else "Project operation failed"
+            return result({"isError":True,"content":[{"type":"text","text":message}]})
+    return error(-32601, "Method not found")
 
 
 if __name__ == "__main__":
