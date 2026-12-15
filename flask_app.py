@@ -110,7 +110,7 @@ def get_assignments():
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "service": "PythonAnywhereBridge", "version": "1.2.0"})
+    return jsonify({"status": "ok", "service": "PythonAnywhereBridge", "version": "1.3.0"})
 
 
 def fetch_github_source():
@@ -356,8 +356,8 @@ def hosted_project(name, filename="index.html"):
 def mcp():
     if not MCP_API_KEY:
         return jsonify({"error": "MCP_API_KEY not configured"}), 503
-    if not hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + MCP_API_KEY):
-        return jsonify({"error": "Unauthorized"}), 401
+    if not mcp_authorized():
+        return jsonify({"error": "Unauthorized"}), 401, {"WWW-Authenticate": 'Bearer resource_metadata="' + ORIGIN + '/.well-known/oauth-protected-resource/mcp"'}
     if request.method != "POST":
         return "", 405
     if request.content_length and request.content_length > 3000000:
@@ -377,7 +377,7 @@ def mcp():
     if method == "initialize":
         version = params.get("protocolVersion")
         return result({"protocolVersion": version if version in {"2025-03-26","2025-06-18","2025-11-25"} else "2025-03-26",
-            "capabilities":{"tools":{}}, "serverInfo":{"name":"PythonAnywhereBridge","version":"1.2.0"}})
+            "capabilities":{"tools":{}}, "serverInfo":{"name":"PythonAnywhereBridge","version":"1.3.0"}})
     if method == "ping":
         return result({})
     if method == "tools/list":
@@ -395,6 +395,111 @@ def mcp():
             message = str(exc) if isinstance(exc, (ValueError, SyntaxError)) else "Project operation failed"
             return result({"isError":True,"content":[{"type":"text","text":message}]})
     return error(-32601, "Method not found")
+
+
+
+import secrets, hashlib, sqlite3, time
+from contextlib import closing
+from urllib.parse import urlencode
+from flask import redirect, render_template_string
+
+ORIGIN = "https://" + PA_DOMAIN
+RESOURCE = ORIGIN + "/mcp"
+CLIENT = "pythonanywhere-bridge"
+SECRET = os.environ.get("OAUTH_CLIENT_SECRET")
+CALLBACK = os.environ.get("OAUTH_REDIRECT_URI", "https://chatgpt.com/connector_platform_oauth_redirect")
+
+def oauth_store():
+    path = BASE_DIR / ".oauth.sqlite3"
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    db = sqlite3.connect(path, timeout=10)
+    db.execute("CREATE TABLE IF NOT EXISTS grants (digest TEXT PRIMARY KEY, kind TEXT, expiry INTEGER, payload TEXT)")
+    db.commit()
+    return db
+
+def oauth_hash(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+def issue(kind, payload, ttl):
+    value = secrets.token_urlsafe(48)
+    with closing(oauth_store()) as db, db:
+        db.execute("DELETE FROM grants WHERE expiry <= ?", (int(time.time()),))
+        db.execute("INSERT INTO grants VALUES (?,?,?,?)", (oauth_hash(value),kind,int(time.time())+ttl,json.dumps(payload)))
+    return value
+
+def lookup(value, kind, consume=False):
+    with closing(oauth_store()) as db, db:
+        if consume:
+            db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT payload FROM grants WHERE digest=? AND kind=? AND expiry>?", (oauth_hash(value),kind,int(time.time()))).fetchone()
+        if row and consume:
+            db.execute("DELETE FROM grants WHERE digest=?", (oauth_hash(value),))
+        return json.loads(row[0]) if row else None
+
+def mcp_authorized():
+    header = request.headers.get("Authorization","")
+    if not header.startswith("Bearer "):
+        return False
+    value = header[7:]
+    if MCP_API_KEY and hmac.compare_digest(value,MCP_API_KEY):
+        return True
+    if not SECRET or len(value)>256:
+        return False
+    return lookup(value,"access") == {"resource":RESOURCE,"client":CLIENT,"scope":"projects","generation":oauth_hash(SECRET)}
+
+@app.get("/.well-known/oauth-protected-resource")
+@app.get("/.well-known/oauth-protected-resource/mcp")
+def protected_metadata():
+    return jsonify(resource=RESOURCE,authorization_servers=[ORIGIN],scopes_supported=["projects"],bearer_methods_supported=["header"])
+
+@app.get("/.well-known/oauth-authorization-server")
+def authorization_metadata():
+    return jsonify(issuer=ORIGIN,authorization_endpoint=ORIGIN+"/oauth/authorize",token_endpoint=ORIGIN+"/oauth/token",response_types_supported=["code"],grant_types_supported=["authorization_code"],code_challenge_methods_supported=["S256"],token_endpoint_auth_methods_supported=["client_secret_post","client_secret_basic"],scopes_supported=["projects"],authorization_response_iss_parameter_supported=True)
+
+@app.route("/oauth/authorize",methods=["GET","POST"])
+def authorize():
+    if not SECRET or not MCP_API_KEY:
+        return "OAuth not configured",503
+    if request.method=="GET":
+        a=request.args
+        if a.get("client_id")!=CLIENT or a.get("redirect_uri")!=CALLBACK:
+            return "Invalid client or redirect",400
+        if a.get("response_type")!="code" or a.get("code_challenge_method")!="S256" or not re.fullmatch(r"[A-Za-z0-9_-]{43}",a.get("code_challenge","")) or a.get("resource",RESOURCE)!=RESOURCE or a.get("scope","projects") not in ("","projects") or not a.get("state"):
+            return redirect(CALLBACK+"?"+urlencode({"error":"invalid_request","state":a.get("state",""),"iss":ORIGIN}))
+        payload={k:a.get(k) for k in ("client_id","redirect_uri","state","code_challenge")}
+        ticket=issue("consent",payload,300)
+        response=app.make_response(render_template_string('<!doctype html><meta name="viewport" content="width=device-width"><title>Authorize</title><h2>Authorize ChatGPT project access</h2><p>Enter your MCP API key to approve access to all projects.</p><form method="post"><input type="hidden" name="ticket" value="{{ticket}}"><input type="password" name="key" required autocomplete="off"><button>Authorize</button></form>',ticket=ticket))
+        response.headers["Content-Security-Policy"]="default-src 'none'; form-action 'self'; frame-ancestors 'none'"
+        response.headers["Cache-Control"]="no-store"
+        response.headers["Referrer-Policy"]="no-referrer"
+        return response
+    payload=lookup(request.form.get("ticket",""),"consent",True)
+    if not payload:
+        return "Expired request",400
+    if not hmac.compare_digest(request.form.get("key",""),MCP_API_KEY):
+        return redirect(CALLBACK+"?"+urlencode({"error":"access_denied","state":payload["state"],"iss":ORIGIN}))
+    code=issue("code",payload,120)
+    return redirect(CALLBACK+"?"+urlencode({"code":code,"state":payload["state"],"iss":ORIGIN}))
+
+@app.post("/oauth/token")
+def token():
+    a=request.form
+    auth=request.authorization
+    client=auth.username if auth and auth.type=="basic" else a.get("client_id","")
+    secret=auth.password if auth and auth.type=="basic" else a.get("client_secret","")
+    if not SECRET or client!=CLIENT or not hmac.compare_digest(secret or "",SECRET):
+        return jsonify(error="invalid_client"),401
+    if a.get("grant_type")!="authorization_code":
+        return jsonify(error="unsupported_grant_type"),400
+    verifier=a.get("code_verifier","")
+    if not re.fullmatch(r"[A-Za-z0-9._~-]{43,128}",verifier):
+        return jsonify(error="invalid_grant"),400
+    payload=lookup(a.get("code",""),"code",True)
+    challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    if not payload or payload["client_id"]!=client or payload["redirect_uri"]!=a.get("redirect_uri") or a.get("resource",RESOURCE)!=RESOURCE or not hmac.compare_digest(payload["code_challenge"],challenge):
+        return jsonify(error="invalid_grant"),400
+    value=issue("access",{"resource":RESOURCE,"client":CLIENT,"scope":"projects","generation":oauth_hash(SECRET)},86400)
+    return jsonify(access_token=value,token_type="Bearer",expires_in=86400,scope="projects"),200,{"Cache-Control":"no-store","Pragma":"no-cache"}
 
 
 if __name__ == "__main__":
