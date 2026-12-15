@@ -7,7 +7,7 @@ import requests
 source = Path("flask_app.py").read_bytes()
 tree = ast.parse(source)
 compile(tree, "flask_app.py", "exec")
-version = next(n.value.value for n in ast.walk(tree) if isinstance(n, ast.Dict) for k,n in zip(n.keys,n.values) if isinstance(k,ast.Constant) and k.value=="version" and isinstance(n,ast.Constant) and isinstance(n.value,str))
+version = next(n.value for n in ast.walk(tree) if isinstance(n, ast.Dict) for k,n in zip(n.keys,n.values) if isinstance(k,ast.Constant) and k.value=="version" and isinstance(n,ast.Constant) and isinstance(n.value,str))
 token = os.environ.get("PA_API_TOKEN")
 if not token:
     raise SystemExit("Configure PA_API_TOKEN in GitHub Actions secrets")
