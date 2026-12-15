@@ -110,7 +110,7 @@ def get_assignments():
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "ok", "service": "PythonAnywhereBridge", "version": "1.3.0"})
+    return jsonify({"status": "ok", "service": "PythonAnywhereBridge", "version": "1.4.0"})
 
 
 def fetch_github_source():
@@ -324,6 +324,8 @@ def delete_project(name, confirm):
     trash = BASE_DIR / ".project_trash"
     trash.mkdir(mode=0o700, exist_ok=True)
     root.rename(trash / (name + "-" + uuid.uuid4().hex))
+    for suffix in (".json", ".log"):
+        (BASE_DIR / ".project_config" / (name + suffix)).unlink(missing_ok=True)
     return {"status": "moved_to_trash"}
 
 @tool("check_python", "Syntax-check a Python project file without executing it.",
@@ -377,7 +379,7 @@ def mcp():
     if method == "initialize":
         version = params.get("protocolVersion")
         return result({"protocolVersion": version if version in {"2025-03-26","2025-06-18","2025-11-25"} else "2025-03-26",
-            "capabilities":{"tools":{}}, "serverInfo":{"name":"PythonAnywhereBridge","version":"1.3.0"}})
+            "capabilities":{"tools":{}}, "serverInfo":{"name":"PythonAnywhereBridge","version":"1.4.0"}})
     if method == "ping":
         return result({})
     if method == "tools/list":
@@ -500,6 +502,149 @@ def token():
         return jsonify(error="invalid_grant"),400
     value=issue("access",{"resource":RESOURCE,"client":CLIENT,"scope":"projects","generation":oauth_hash(SECRET)},86400)
     return jsonify(access_token=value,token_type="Bearer",expires_in=86400,scope="projects"),200,{"Cache-Control":"no-store","Pragma":"no-cache"}
+
+
+
+# RLS-preserving Supabase runtime. No arbitrary code execution or admin keys.
+PRIVATE_CONFIG = BASE_DIR / ".project_config"
+
+def config_path(name):
+    project_path(name)
+    PRIVATE_CONFIG.mkdir(mode=0o700, exist_ok=True)
+    return PRIVATE_CONFIG / (name + ".json")
+
+def load_config(name):
+    if not project_path(name).is_dir():
+        raise ValueError("Project not found")
+    p = config_path(name)
+    return json.loads(p.read_text()) if p.exists() else {"apis": {}, "active": {}}
+
+def save_config(name, config):
+    p = config_path(name)
+    with tempfile.NamedTemporaryFile(dir=PRIVATE_CONFIG, mode="w", delete=False) as tmp:
+        json.dump(config, tmp)
+        temp = tmp.name
+    os.replace(temp, p)
+
+def db_headers(config):
+    key = config.get("publishable_key", "")
+    if not key.startswith("sb_publishable_"):
+        raise ValueError("Configure a Supabase publishable key first")
+    return {"apikey": key, "Accept": "application/json"}
+
+@tool("connect_database", "Associate a Supabase project using its public publishable key, never a secret or service-role key.",
+      {"name":S,"project_ref":S,"publishable_key":S},["name","project_ref","publishable_key"])
+def connect_database(name, project_ref, publishable_key):
+    if not re.fullmatch(r"[a-z0-9]{20}",project_ref) or not re.fullmatch(r"sb_publishable_[A-Za-z0-9_-]{10,200}",publishable_key):
+        raise ValueError("Invalid project reference or publishable key")
+    config = load_config(name)
+    config.update(project_ref=project_ref,publishable_key=publishable_key,active={})
+    save_config(name,config)
+    return {"connected":project_ref,"backend":"disabled until deployed"}
+
+@tool("test_database","Test outbound HTTPS and Supabase Data API access.",{"name":S},["name"])
+def test_database(name):
+    config=load_config(name)
+    headers=db_headers(config)
+    r=requests.get("https://"+config["project_ref"]+".supabase.co/rest/v1/",headers=headers,timeout=10,allow_redirects=False)
+    return {"status":r.status_code,"reachable":True,"ok":r.ok}
+
+@tool("list_project_secrets","List names of configured database credentials; never returns values.",{"name":S},["name"])
+def list_project_secrets(name):
+    config=load_config(name)
+    return {"configured":["SUPABASE_PUBLISHABLE_KEY"] if config.get("publishable_key") else []}
+
+@tool("create_api","Configure a table API with explicit allowed columns and methods. Requires Supabase user JWT and RLS.",
+      {"name":S,"endpoint":S,"table":S,"columns":{"type":"array","items":S},"methods":{"type":"array","items":{"type":"string","enum":["GET","POST","PATCH","DELETE"]}}},["name","endpoint","table","columns","methods"])
+def create_api(name,endpoint,table,columns,methods):
+    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,63}",endpoint) or not re.fullmatch(r"[a-z][a-z0-9_]{0,62}",table):
+        raise ValueError("Invalid endpoint or table")
+    if not isinstance(columns,list) or not columns or len(columns)>50 or any(not isinstance(c,str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,62}",c) for c in columns):
+        raise ValueError("Explicit column names required")
+    if not isinstance(methods,list) or not methods or any(m not in ("GET","POST","PATCH","DELETE") for m in methods):
+        raise ValueError("Invalid methods")
+    if any(m in methods for m in ("PATCH","DELETE")) and "id" not in columns:
+        raise ValueError("Mutations require an id column")
+    config=load_config(name)
+    config["apis"][endpoint]={"table":table,"columns":columns,"methods":methods}
+    save_config(name,config)
+    return {"endpoint":endpoint,"status":"staged"}
+
+@tool("deploy_backend","Activate configured table APIs after verifying grants and RLS in Supabase.",{"name":S,"confirm_rls":{"type":"boolean"}},["name","confirm_rls"])
+def deploy_backend(name,confirm_rls):
+    if confirm_rls is not True:
+        raise ValueError("Confirm RLS and least-privilege grants first")
+    config=load_config(name)
+    db_headers(config)
+    config["active"]=config["apis"]
+    save_config(name,config)
+    return {"status":"active","base_url":ORIGIN+"/api/projects/"+name+"/","endpoints":list(config["active"])}
+
+@tool("get_project_logs","Return recent sanitized runtime request status records.",{"name":S},["name"])
+def get_project_logs(name):
+    load_config(name)
+    p=PRIVATE_CONFIG/(name+".log")
+    if not p.exists():
+        return {"logs":[]}
+    with p.open("rb") as fh:
+        fh.seek(max(0,p.stat().st_size-16000))
+        return {"logs":fh.read().decode(errors="replace").splitlines()[-50:]}
+
+def runtime_log(name, endpoint, status):
+    p=PRIVATE_CONFIG/(name+".log")
+    with PROJECT_LOCK:
+        if p.exists() and p.stat().st_size>100000:
+            p.unlink()
+        with p.open("a") as fh:
+            fh.write(datetime.now(timezone.utc).isoformat()+" "+request.method+" "+endpoint+" "+str(status)+"\n")
+
+@app.route("/api/projects/<name>/<endpoint>",methods=["GET","POST","PATCH","DELETE","OPTIONS"])
+def project_api(name,endpoint):
+    # Sandboxed static pages have an opaque origin; never use cookies here.
+    if request.method=="OPTIONS":
+        return "",204,{"Access-Control-Allow-Origin":"null","Access-Control-Allow-Headers":"Authorization, Content-Type","Access-Control-Allow-Methods":"GET, POST, PATCH, DELETE, OPTIONS","Vary":"Origin"}
+    def reply(data,status):
+        return jsonify(data),status,{"Access-Control-Allow-Origin":"null","Vary":"Origin","Cache-Control":"no-store","X-Content-Type-Options":"nosniff"}
+    try:
+        config=load_config(name)
+        spec=config["active"].get(endpoint)
+        if not spec or request.method not in spec["methods"]:
+            return reply({"error":"Not found"},404)
+        auth=request.headers.get("Authorization","")
+        if not re.fullmatch(r"Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+",auth) or len(auth)>8192:
+            return reply({"error":"Supabase user access token required"},401)
+        headers=db_headers(config)
+        headers["Authorization"]=auth
+        base="https://"+config["project_ref"]+".supabase.co"
+        # Verify user token before forwarding; never accept an admin key as user identity.
+        user=requests.get(base+"/auth/v1/user",headers=headers,timeout=10,allow_redirects=False)
+        if user.status_code!=200 or not user.json().get("id"):
+            return reply({"error":"Invalid user session"},401)
+        params={"select":",".join(spec["columns"])}
+        body=None
+        if request.method=="GET":
+            params["limit"]=min(100,max(1,int(request.args.get("limit","50"))))
+        if request.method in ("PATCH","DELETE"):
+            row_id=request.args.get("id","")
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}",row_id):
+                return reply({"error":"Valid id required"},400)
+            params["id"]="eq."+row_id
+        if request.method in ("POST","PATCH"):
+            if request.content_length is None or request.content_length>65536:
+                return reply({"error":"Body too large or missing length"},413)
+            body=request.get_json(silent=True)
+            if not isinstance(body,dict) or not body or not set(body)<=set(spec["columns"]):
+                return reply({"error":"Invalid columns"},400)
+        headers["Prefer"]="return=representation"
+        r=requests.request(request.method,base+"/rest/v1/"+spec["table"],headers=headers,params=params,json=body,timeout=12,allow_redirects=False)
+        runtime_log(name,endpoint,r.status_code)
+        if not r.ok:
+            return reply({"error":"Database request rejected"},r.status_code if 400<=r.status_code<500 else 502)
+        return reply(r.json() if r.content else {},r.status_code)
+    except (ValueError,KeyError,TypeError):
+        return reply({"error":"Invalid request or configuration"},400)
+    except requests.RequestException:
+        return reply({"error":"Database unavailable"},502)
 
 
 if __name__ == "__main__":
