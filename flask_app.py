@@ -469,7 +469,7 @@ def authorize():
         payload={k:a.get(k) for k in ("client_id","redirect_uri","state","code_challenge")}
         ticket=issue("consent",payload,300)
         response=app.make_response(render_template_string('<!doctype html><meta name="viewport" content="width=device-width"><title>Authorize</title><h2>Authorize ChatGPT project access</h2><p>Enter your MCP API key to approve access to all projects.</p><form method="post"><input type="hidden" name="ticket" value="{{ticket}}"><input type="password" name="key" required autocomplete="off"><button>Authorize</button></form>',ticket=ticket))
-        response.headers["Content-Security-Policy"]="default-src 'none'; form-action 'self'; frame-ancestors 'none'"
+        response.headers["Content-Security-Policy"]="default-src 'none'; form-action 'self' https://chatgpt.com; frame-ancestors 'none'"
         response.headers["Cache-Control"]="no-store"
         response.headers["Referrer-Policy"]="no-referrer"
         return response
